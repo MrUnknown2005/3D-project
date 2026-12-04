@@ -148,7 +148,62 @@ try {
   await closeDialog("Editor controls");
   await canvas.focus();await page.keyboard.press("w");
   assert.equal(await page.locator("body").getAttribute("data-walk-key"),"true");
+
+  const cameraDetails=page.locator(".camera-bars details");
+  const cameraField=name=>cameraDetails.getByLabel(name,{exact:true});
+  const cameraValue=async name=>Number(await cameraField(name).inputValue());
+  const waitForMovement=changes=>page.waitForFunction(changes=>changes.every(([name,from,direction])=>{
+    const input=document.querySelector(`.camera-bars input[aria-label="${name}"]`);
+    return input&&(Number(input.value)-from)*direction>.025;
+  }),changes);
+  const moveCamera=async (keys,axes)=>{
+    await canvas.focus();
+    const changes=await Promise.all(axes.map(async ([name,direction])=>[name,await cameraValue(name),direction]));
+    for(const key of keys)await page.keyboard.down(key);
+    try {await waitForMovement(changes);}
+    finally {for(const key of keys)await page.keyboard.up(key);}
+  };
+  await cameraDetails.locator("summary").click();
+  const geometryBefore=(await save()).entities;
+  const selectedBefore=await inspector.getByLabel("Name",{exact:true}).inputValue();
+  for(const [mode,forward,forwardSign,right,rightSign] of [
+    ["Perspective","Pan Z",-1,"Pan X",1], ["Orthographic","Pan Z",-1,"Pan X",1],
+    ["Plan","Pan X",1,"Pan Z",1], ["Front","Camera zoom",1,"Pan X",1],
+    ["Side","Camera zoom",1,"Pan Z",-1], ["Walk","Pan Z",-1,"Pan X",1],
+  ]) {
+    await page.getByLabel("Camera view").selectOption(mode);
+    if(mode==="Plan")await button("Align East").click();
+    await moveCamera(["w"],[[forward,forwardSign]]);
+    await moveCamera(["s"],[[forward,-forwardSign]]);
+    await moveCamera(["d"],[[right,rightSign]]);
+    await moveCamera(["a"],[[right,-rightSign]]);
+    await moveCamera(["q"],[[mode==="Plan"?"Camera zoom":"Pan height",mode==="Plan"?-1:1]]);
+    await moveCamera(["e"],[[mode==="Plan"?"Camera zoom":"Pan height",mode==="Plan"?1:-1]]);
+  }
+  await moveCamera(["ArrowUp"],[["Pan Z",-1]]);
   await page.getByLabel("Camera view").selectOption("Perspective");
+  await moveCamera(["w","q"],[["Pan Z",-1],["Pan height",1]]);
+  await canvas.focus();
+  const beforeHold=await cameraValue("Pan Z");
+  await page.keyboard.down("w");
+  await waitForMovement([["Pan Z",beforeHold,-1]]);
+  await button("Settings").click();
+  await page.keyboard.up("w");
+  await closeDialog("Settings");
+  const stopped=await cameraValue("Pan Z");
+  const buildSearch=page.getByLabel("Search Build",{exact:true});
+  await buildSearch.fill("");
+  await buildSearch.pressSequentially("wasdqe");
+  assert.equal(await buildSearch.inputValue(),"wasdqe");
+  await buildSearch.fill("pet");
+  assert.equal(await cameraValue("Pan Z"),stopped);
+  assert.equal(await inspector.getByLabel("Name",{exact:true}).inputValue(),selectedBefore);
+  await canvas.focus();await page.keyboard.press("Shift+w");
+  assert.equal(await button("Draw wall tool").getAttribute("aria-pressed"),"true");
+  await page.keyboard.press("Escape");
+  await page.getByLabel("Camera view").selectOption("Perspective");
+  assert.deepEqual((await save()).entities,geometryBefore);
+  console.log("Keyboard navigation, diagonal movement, text focus, and the wall shortcut passed across all camera views.");
 
   await layer("Imported test chair");
   await canvas.focus();await page.keyboard.press("Control+c");
@@ -184,6 +239,7 @@ try {
   await button("Build",library).click();
   assert(await button("Draw wall",library).isDisabled());
   assert(await button("Focus selection").isEnabled());
+  await moveCamera(["q"],[["Pan height",1]]);
   await button("Return to editing").click();
   console.log("Build controls, Walk focus, clipboard, overview, room slabs, locked tiles, and secondary-floor walls passed.");
 
@@ -248,12 +304,80 @@ try {
     buffer:Buffer.from(JSON.stringify({version:1,name:"Relaunch collection",models:[{assetId:"import:"+model.id,name:"Relaunch triangle"}]})),
   });
   await dialog("Import furniture collection").waitFor({state:"hidden"});
+  const expandedFilters=library.locator("details.catalog-discovery[open] > summary");
+  while(await expandedFilters.count())await expandedFilters.first().click();
+  await button("Clear filters",library).click();
+  await page.getByLabel("Search furniture").fill("sofa");
+  const firstSofa=library.locator(".asset-card").first();
+  await firstSofa.scrollIntoViewIfNeeded();
+  const preview=firstSofa.locator(".asset-preview");
+  await preview.locator("img").waitFor();
+  const thumbnail=await preview.locator("img").getAttribute("src");
+  const previewColor=()=>preview.evaluate(node=>getComputedStyle(node).backgroundColor);
+  const darkPreview=await previewColor();
+  const settings=dialog("Settings");
+  const night=settings.getByRole("switch",{name:"Night",exact:true});
+  const dark=settings.getByRole("switch",{name:"Dark",exact:true});
+  await button("Settings").click();
+  assert.equal(await night.isChecked(),false);
+  assert.equal(await dark.isChecked(),true);
+  await night.check();
+  assert.equal(await button("Night mode").getAttribute("aria-pressed"),"true");
+  assert.equal(await previewColor(),darkPreview);
+  await dark.press("Space");
+  assert.equal(await dark.isChecked(),false);
+  assert.equal(await night.isChecked(),true);
+  const lightPreview=await previewColor();
+  assert.notEqual(lightPreview,darkPreview);
+  assert.equal(await preview.locator("img").getAttribute("src"),thumbnail);
+  await night.uncheck();
+  assert.equal(await button("Night mode").getAttribute("aria-pressed"),"false");
+  assert.equal(await previewColor(),lightPreview);
+  await settings.getByLabel("Measurement units").selectOption("cm");
+  for(const label of ["Snap to grid","Snap rotation","Snap placement to surfaces","Show alignment guides"])
+    await settings.getByLabel(label,{exact:true}).uncheck();
+  await setNumber("Grid spacing",35,settings);
+  await setNumber("Rotation snap",30,settings);
+  await setNumber("Tile width",70,settings);
+  await setNumber("Tile thickness",4,settings);
+  await setNumber("Tile length",80,settings);
+  const spacingSlider=settings.getByRole("slider",{name:"Grid spacing slider"});
+  const spacing=await spacingSlider.boundingBox();
+  await page.mouse.move(spacing.x+spacing.width*.8,spacing.y+spacing.height/2);
+  await page.mouse.down();
+  await page.mouse.move(spacing.x+spacing.width*.9,spacing.y+spacing.height/2);
+  assert.notEqual(await settings.getByLabel("Grid spacing",{exact:true}).inputValue(),"35");
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  assert.equal(await settings.getByLabel("Grid spacing",{exact:true}).inputValue(),"35");
+  await button("Done",settings).click();
+  await button("Grid").click();
+  await button("Night mode").click();
+  await button("Settings").click();
+  assert.equal(await night.isChecked(),true);
+  await button("Done",settings).click();
+  assert.equal((await save()).lighting.time,"Night");
+
+  await layer("Middle room");
+  await button("Build",library).click();
+  await page.getByLabel("Search Build",{exact:true}).fill("Mosaic");
+  await page.getByLabel("Flooring placement").selectOption("room");
+  await button("Mosaic",library).click();
+  const tileDialog=dialog("Tile selected room");
+  assert.equal(await tileDialog.getByLabel("Tile width",{exact:true}).inputValue(),"20");
+  await closeDialog("Tile selected room");
+  await button("Settings").click();
+  assert.equal(await settings.getByLabel("Tile width",{exact:true}).inputValue(),"70");
+  await button("Done",settings).click();
+  await button("Catalog",library).click();
+
   await page.waitForFunction(async expected=>{
     const response=await fetch("/api/preferences");
     const data=await response.json();
+    const editor=JSON.parse(data["habitat-editor-settings"]??"{}");
     return data["habitat-zoom:library"]==="125"&&data["habitat-zoom:inspector"]==="125"&&
       JSON.parse(data["habitat-workspace-panels"]??"{}").library===expected&&
-      JSON.parse(data["habitat-floors:repair-home"]??"{}").activeId==="middle";
+      JSON.parse(data["habitat-floors:repair-home"]??"{}").activeId==="middle"&&editor.dark===false&&editor.gridStep===.35&&editor.showGrid===false;
   },Number(finalWidth),{polling:180});
   const original=base;
   await close(server);
@@ -266,12 +390,35 @@ try {
   assert.equal(await button("Reset Inspector zoom").innerText(),"125%");
   assert.equal(await page.getByRole("separator",{name:"Resize Library",exact:true}).getAttribute("aria-valuenow"),finalWidth);
   await button("Middle floor",page.locator(".viewport-floor")).waitFor();
+  await button("Settings").click();
+  assert.equal(await night.isChecked(),true);
+  assert.equal(await dark.isChecked(),false);
+  assert.equal(await settings.getByLabel("Measurement units").inputValue(),"cm");
+  assert.equal(await button("Grid").getAttribute("aria-pressed"),"false");
+  for(const label of ["Snap to grid","Snap rotation","Snap placement to surfaces","Show alignment guides"])
+    assert.equal(await settings.getByLabel(label,{exact:true}).isChecked(),false);
+  for(const [label,value] of [["Grid spacing","35"],["Rotation snap","30"],["Tile width","70"],["Tile thickness","4"],["Tile length","80"]])
+    assert.equal(await settings.getByLabel(label,{exact:true}).inputValue(),value);
+  await button("Done",settings).click();
   await button("Weather").click();
   assert.equal(await button("Reset Weather zoom",dialog("Weather")).innerText(),"150%");
   await closeDialog("Weather");
   await page.getByLabel("Search furniture").fill("Relaunch triangle");
   await library.getByText("Relaunch triangle",{exact:true}).waitFor();
-  console.log("A server stop and relaunch on a different port retained zooms, pane width, floor scope, and collection metadata.");
+  const dayProject={...project,id:"day-house",name:"Day lighting house",lighting:{time:"Day"}};
+  assert.equal((await fetch(base+"/api/projects/"+dayProject.id,json("PUT",dayProject))).status,200);
+  const openSaved=async name=>{
+    await page.locator(".project-switch").click();
+    await button("Open project").click();
+    await dialog("Open project").locator(".saved-project").filter({has:page.getByText(name,{exact:true})}).click();
+    await button(name).waitFor();
+  };
+  await openSaved(dayProject.name);
+  assert.equal(await button("Night mode").getAttribute("aria-pressed"),"false");
+  assert.equal(await page.locator("html").getAttribute("data-theme"),"light");
+  await openSaved(project.name);
+  assert.equal(await button("Night mode").getAttribute("aria-pressed"),"true");
+  console.log("Theme, thumbnail backgrounds, tile defaults, project lighting, and workspace settings passed across a server relaunch.");
 
   const openReferences=async()=>{
     await page.locator(".project-switch").click();

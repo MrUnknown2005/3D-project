@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { initializePreferences } from "./preferences";
+import { readEditorSettings, saveEditorSettings, type EditorSettings, type SettingsPreview } from "./editor-settings";
 import { ArrowDownToLine, ArrowUpFromLine, Axis3D, Box, BrickWall, Check, ChevronDown, CircleHelp, Focus, FolderOpen, Grid2X2, House, Layers3, Magnet, Maximize, Minus, Moon, MousePointer2, Move, Plus, Redo2, RotateCw, Save, SquareDashed, Sun, Undo2, X } from "lucide-react";
 import { catalog, type CatalogAsset } from "./catalog";
 import { sampleProject } from "./demo";
@@ -46,7 +47,6 @@ import { PanelToggle, SectionZoom, useSectionZoom, useWorkspacePanels, Workspace
 
 
 const views: View[] = ["Perspective", "Plan", "Orthographic", "Front", "Side", "Walk"];
-const tileDefaults = [.5, .02, .5] as Vec3;
 const labels: Record<Tool,string> = {
   Select: "", Wall: "Choose the wall’s start and end points.", Room: "Click corners. Press Enter to close the room.",
   Tile: "Click anywhere to place a tile.", Floor: "Click corners. Press Enter to finish the floor.",
@@ -58,33 +58,30 @@ const labels: Record<Tool,string> = {
 type Modal = "new" | "open" | "saveAs" | "rename" | "model" | "fill" | "preferences" | "help" | "references" | "collection" | "deleteFloor" | "transfer" | "fitFloor" | "fitWallTops" | "weather" | "check" | "guide" | "anderson" | undefined;
 type History = { project: Project; past: Project[]; future: Project[] };
 
-function ModalFrame({ title, close, children, footer, side }: { title: string; close: () => void; children: ReactNode; footer?: ReactNode; side?:boolean }) {
+function ModalFrame({ title, close, children, footer, side, zoomKey = title }: { title: string; close: () => void; children: ReactNode; footer?: ReactNode; side?:boolean; zoomKey?:string }) {
   const dialog=useRef<HTMLDivElement>(null);
-  const canZoom=["Open project","Reference designs","Import furniture collection","Project Check","Weather","Anderson","Placement settings","Import local model","Editor controls","Start Here"].includes(title);
-  const magnification=useSectionZoom("dialog:"+title,canZoom);
-  const dismiss=useRef(close);
-  dismiss.current=close;
+  const canZoom=["Open project","Reference designs","Import furniture collection","Project Check","Weather","Anderson","Placement settings","Import local model","Editor controls","Start Here"].includes(zoomKey);
+  const magnification=useSectionZoom("dialog:"+zoomKey,canZoom);
   useEffect(()=>{
     const previous=document.activeElement as HTMLElement|null;
     const current=dialog.current;
     if(!current)return;
     if(!current.contains(document.activeElement))current.focus();
-    const key=(event:KeyboardEvent)=>{
+    return ()=>{if(previous?.isConnected)previous.focus();};
+  },[]);
+  return <div className={"modal-backdrop"+(side?" weather-backdrop":"")} onMouseDown={event => { if (event.target === event.currentTarget) close(); }}>
+    <div ref={dialog} tabIndex={-1} className="dialog" role="dialog" aria-modal="true" aria-label={title} onKeyDown={event=>{
       if(event.defaultPrevented)return;
-      if(event.key==="Escape"){event.stopPropagation();dismiss.current();return;}
+      if(event.key==="Escape"){event.stopPropagation();close();return;}
       if(event.key!=="Tab")return;
+      const current=event.currentTarget;
       const options=[...current.querySelectorAll<HTMLElement>("button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),summary,[tabindex='0']")]
         .filter(item=>item.getClientRects().length&&!item.closest("[hidden]"));
       const first=options[0],last=options.at(-1);
       if(event.shiftKey&&(!options.includes(document.activeElement as HTMLElement)||document.activeElement===first)){
         event.preventDefault();(last??current).focus();
       }else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();(first??current).focus();}
-    };
-    current.addEventListener("keydown",key);
-    return ()=>{current.removeEventListener("keydown",key);if(previous?.isConnected)previous.focus();};
-  },[]);
-  return <div className={"modal-backdrop"+(side?" weather-backdrop":"")} onMouseDown={event => { if (event.target === event.currentTarget) close(); }}>
-    <div ref={dialog} tabIndex={-1} className="dialog" role="dialog" aria-modal="true" aria-label={title}>
+    }}>
       <div className="dialog-header"><h2>{title}</h2><IconButton label="Close dialog" onClick={close}><X /></IconButton></div>
       {canZoom&&<SectionZoom name={title} {...magnification}/>}
       <div className="dialog-content" style={{zoom:canZoom?magnification.zoom/100:1}}>{children}</div>
@@ -142,6 +139,7 @@ function App() {
   const objectAnchor=useRef<ObjectAnchorChannel>({});
   const [partList, setParts] = useState<{ id: string; list: PartInfo[] }>({ id: "", list: [] });
   const [view, setView] = useState<View>("Perspective");
+  const cameraView = scope.wholeBuilding ? "Perspective" : view;
   useEffect(()=>{if(view==="Walk")stage.current?.querySelector("canvas")?.focus({preventScroll:true});},[view]);
   const [tool, setTool] = useState<Tool>("Select");
   const [gizmo, setGizmo] = useState<Gizmo>("translate");
@@ -149,21 +147,19 @@ function App() {
   const [dragged, setDragged] = useState<CatalogAsset>();
   const [yaw, setYaw] = useState(0);
   const [points, setPoints] = useState<Point[]>([]);
-  const [grid, setGrid] = useState(true);
-  const [gridStep,setGridStep]=useState(.1);
-  const [angleStep,setAngleStep]=useState(Math.PI/12);
-  const [surface, setSurface] = useState(true);
-  const [angle, setAngle] = useState(true);
-  const [guides, setGuides] = useState(true);
-  const [showGrid, setShowGrid] = useState(true);
+  const [settings, setSettings] = useState(readEditorSettings);
+  const committedSettings = useRef(settings);
+  const [settingsPreview, setSettingsPreview] = useState<SettingsPreview>();
+  const { dark, units, grid, gridStep, angle, angleStep, surface, guides, showGrid, tile: defaultTile } = { ...settings, ...settingsPreview };
   const [layers, showLayers] = useState(false);
-  const [units, setUnits] = useState<"m" | "cm">("m");
   const [floor, setFloor] = useState("Hardwood");
   const [garden, setGarden] = useState<{ kind: keyof typeof gardenDefaults; finish: string }>({ kind: "Lawn", finish: "Short grass" });
   const [windowPreset, setWindowPreset] = useState<WindowPreset>();
   const [buildChoice, setBuildChoice] = useState<BuildChoice>();
   const [mountedAsset, setMountedAsset] = useState<CatalogAsset>();
-  const [tile, setTile] = useState<Vec3>(tileDefaults);
+  const [tilePresetSize, setTilePresetSize] = useState<Vec3>();
+  const tile = tilePresetSize ?? defaultTile;
+  const [fillTile, setFillTile] = useState<Vec3>(defaultTile);
   const [hover, setHover] = useState<{coords:string;overlap:boolean;hint?:string;blocked?:boolean}>({ coords: "", overlap: false });
   const [modal, setModal] = useState<Modal>();
   const [projectMenu, setProjectMenu] = useState(false);
@@ -244,6 +240,14 @@ function App() {
   const clearIssue=(id:string)=>setRuntimeIssues(previous=>previous.some(entry=>entry.id===id)?previous.filter(entry=>entry.id!==id):previous);
   const description=(reason:unknown)=>reason instanceof Error?reason.message:"The operation could not be completed.";
   const error = (reason: unknown) => notify(description(reason),true);
+  const changeSettings = (patch: Partial<EditorSettings>) => {
+    const next = { ...committedSettings.current, ...patch };
+    committedSettings.current = next;
+    setSettingsPreview(undefined);
+    setSettings(next);
+    document.documentElement.dataset.theme = next.dark ? "dark" : "light";
+    void saveEditorSettings(next).catch(error);
+  };
   const refreshAssetFiles=()=>void api.files().then(files=>{setAssetFiles(files);clearIssue("asset-list");}).catch(reason=>
     recordIssue({id:"asset-list",title:"Assets could not be checked",detail:description(reason),action:"assets"}));
   const commit = (action: (project: Project) => Project) => {
@@ -280,6 +284,12 @@ function App() {
   };
   const finishSize=(request:ResizeRequest)=>commitIntent({kind:"size",request});
   const updateLighting = (patch: Project["lighting"]) => { if(!scope.wholeBuilding) commit(current => ({ ...current, lighting: { ...current.lighting, ...patch } })); };
+  const toggleNight = () => {
+    if (scope.wholeBuilding) return;
+    setSolarPlaying(false);
+    setPreviewSolar(undefined);
+    updateLighting({ time: night ? "Day" : "Night", hour: undefined });
+  };
   const setEntities = (entities: Entity[]) => commit(current => ({ ...current, entities }));
   const undo = () => {
     if(scope.wholeBuilding)return;
@@ -315,6 +325,7 @@ function App() {
     if(scope.wholeBuilding) return;
     if(panelUI.compact&&next!=="Select")panelUI.closeDrawer();
     cancel();
+    if (next === "Tile") setTilePresetSize(undefined);
     setTool(next);
     if (["Wall", "Room", "Floor", "Tile", "Garden"].includes(next)) setView("Plan");
     if (["Door", "Window", "Passage", "Balcony", "Pet", "Cover"].includes(next) && ["Plan", "Walk"].includes(view)) setView("Perspective");
@@ -466,9 +477,12 @@ function App() {
     if(scope.wholeBuilding)return;
     if(choice.kind==="floor-shape"){if(!scope.wholeBuilding){changeTool("Floor");setBuildChoice(choice);}return;}
     if (choice.kind === "flooring") {
-      setFloor(choice.name); setTile(choice.size);
-      if (choice.action === "room") { cancel(); floorRoom(true); }
-      else changeTool(choice.action === "tile" ? "Tile" : "Floor");
+      setFloor(choice.name);
+      if (choice.action === "room") { cancel(); floorRoom(true, choice.size); }
+      else {
+        changeTool(choice.action === "tile" ? "Tile" : "Floor");
+        if (choice.action === "tile") setTilePresetSize(choice.size);
+      }
       return;
     }
     changeTool(choice.kind === "door" ? choice.preset.style === "pet" ? "Pet" : "Door"
@@ -553,9 +567,9 @@ function App() {
       addOpening(wall, tool, hit.offset, windowPreset);
     }
   };
-  const floorRoom = (withTiles: boolean) => {
+  const floorRoom = (withTiles: boolean, size = settings.tile) => {
     if (scope.wholeBuilding || !singleRoom) return;
-    if (withTiles) { setModal("fill"); return; }
+    if (withTiles) { setFillTile(size); setModal("fill"); return; }
     const existing=project.entities.find(item=>item.kind==="floor"&&item.roomId===singleRoom.id);
     if(existing){setSelected([existing.id]);notify("This room already has a structural slab.");return;}
     const item = floorForRoom(singleRoom, chooseFlooring(floor));
@@ -570,13 +584,13 @@ function App() {
       return;
     }
     try {
-      const pieces = tileRoom(singleRoom, tile[0], tile[2], tile[1], chooseFlooring(floor));
+      const pieces = tileRoom(singleRoom, fillTile[0], fillTile[2], fillTile[1], chooseFlooring(floor));
       const rest = project.entities.filter(item => !(item.roomId === singleRoom.id && item.kind === "tile" && !item.locked));
       let slab = rest.find(item => item.kind === "floor" && item.roomId === singleRoom.id);
       if (!slab) {
         slab = floorForRoom(singleRoom, chooseFlooring("Concrete"));
         if(singleRoom.levelId!==groundId){slab.size[1]=upperSlabThickness;slab.position[1]-=upperSlabThickness;}
-        else slab.size[1]=tile[1];
+        else slab.size[1]=fillTile[1];
         rest.push(slab);
       }
       for (const piece of pieces) piece.position[1] = slab.position[1] + slab.size[1];
@@ -733,8 +747,9 @@ function App() {
     return () => {scene.current?.dispose();scene.current=null;};
   }, [renderAttempt]);
   const fitPreview=modal==="fitWallTops"&&active?.kind==="floor"?active.levelId:undefined;
-  const update = useMemo<SceneState>(() => ({ project: displayed, selected:selectionIds, view:fitPreview&&view==="Plan"?"Perspective":view, tool, gizmo, objectEdit:viewportEdit, grid, angle, surface, guides, armed, yaw, points, showGrid, floorScope:fitPreview?{activeId:fitPreview,secondaryId:belowActive}:scope,gridStep,angleStep,units,gardenSurface,gardenScale,pauseMotion,solarPlaying,solarSpeed }),
-    [displayed, selectionIds, view, tool, gizmo, viewportEdit, grid, angle, surface, guides, armed, yaw, points, showGrid,scope,gridStep,angleStep,units,gardenSurface,gardenScale,pauseMotion,solarPlaying,solarSpeed,fitPreview,belowActive]);
+  const navigationBlocked = Boolean(modal || projectMenu);
+  const update = useMemo<SceneState>(() => ({ project: displayed, selected:selectionIds, view:fitPreview&&view==="Plan"?"Perspective":view, tool, gizmo, objectEdit:viewportEdit, grid, angle, surface, guides, armed, yaw, points, showGrid, floorScope:fitPreview?{activeId:fitPreview,secondaryId:belowActive}:scope,gridStep,angleStep,units,gardenSurface,gardenScale,pauseMotion,solarPlaying,solarSpeed,navigationBlocked }),
+    [displayed, selectionIds, view, tool, gizmo, viewportEdit, grid, angle, surface, guides, armed, yaw, points, showGrid,scope,gridStep,angleStep,units,gardenSurface,gardenScale,pauseMotion,solarPlaying,solarSpeed,fitPreview,belowActive,navigationBlocked]);
   useEffect(() => scene.current?.update(update), [update,renderAttempt]);
 
   const setProject = (input: Project, saved: boolean, updatedAt?:string) => {
@@ -963,7 +978,7 @@ function App() {
       }
       const element = event.target as HTMLElement | null;
       if (element?.closest("input,select,textarea,[contenteditable],button") && document.activeElement === element && !event.ctrlKey && !event.metaKey) return;
-      if(modal)return;
+      if(event.defaultPrevented||modal||projectMenu)return;
       const key = event.key.toLowerCase();
       if (event.ctrlKey || event.metaKey) {
         if (key === "s") { event.preventDefault(); store(project, true).catch(error); }
@@ -986,11 +1001,12 @@ function App() {
         }
         return;
       }
-      if (modal || view === "Walk" || scope.wholeBuilding) return;
+      if (scope.wholeBuilding) return;
+      if (key === "w" && event.shiftKey && !event.altKey && !event.repeat) { event.preventDefault(); changeTool("Wall"); return; }
+      if (view === "Walk") return;
       if (key === "enter" && ["Room", "Floor", "Garden"].includes(tool)) finishRoom();
       if (key === "delete") remove();
       if (key === "v") cancel();
-      if (key === "w") changeTool("Wall");
       if (key === "f") scene.current?.focus();
       if (key === "r") { if (armed||floorStamp) rotatePlacement(); else setGizmo("rotate"); }
     };
@@ -1084,7 +1100,7 @@ function App() {
           <IconButton disabled={scope.wholeBuilding} label="Rotate selection" pressed={gizmo === "rotate"} onClick={() => { if (armed||floorStamp) rotatePlacement(); else { cancel(); setGizmo("rotate"); } }}><RotateCw /></IconButton>
           <IconButton disabled={scope.wholeBuilding} label="Resize selection" pressed={gizmo === "scale"} onClick={() => { cancel(); setGizmo("scale"); }}><SquareDashed /></IconButton>
         </div><div className="tool-buttons scene-lighting"><span className="tool-group-label">Conditions</span>
-          <button type="button" aria-label="Night mode" disabled={scope.wholeBuilding} aria-pressed={night} onClick={() => {setSolarPlaying(false);updateLighting({ time: night ? "Day" : "Night", hour:undefined });}}>
+          <button type="button" aria-label="Night mode" disabled={scope.wholeBuilding} aria-pressed={night} onClick={toggleNight}>
             {night ? <Moon size={15} /> : <Sun size={15} />} <span>{night ? "Night" : "Day"}</span>
           </button>
           <button type="button" aria-label="Weather" onClick={()=>openDialog("weather")}>Weather <span className="weather-brief">{weatherSettings(project.weather).name}</span></button>
@@ -1107,7 +1123,7 @@ function App() {
           <span className="editor-mode">{scope.wholeBuilding?"Preview":armed?"Place item":tool==="Select"?gizmo==="translate"?"Select or move":gizmo==="rotate"?"Rotate selection":"Resize selection":tool==="Garden"?"Draw garden":tool}</span>
           <span>{scope.wholeBuilding?"Return to editing to make changes.":armed?"Pick a surface in the viewport.":tool==="Select"?"Select an item to see its controls.":labels[tool]}</span>
         </div>
-        <button className="view-cube" onClick={() => scene.current?.reset()} title="Reset current view" aria-label="Reset current view"><Axis3D /><span className="view-label">{view === "Walk" ? "WALK" : view === "Plan" ? "TOP" : view === "Perspective" ? "3D" : view.toUpperCase()}</span></button>
+        <button className="view-cube" onClick={() => scene.current?.reset()} title="Reset current view" aria-label="Reset current view"><Axis3D /><span className="view-label">{cameraView === "Plan" ? "TOP" : cameraView === "Perspective" ? "3D" : cameraView.toUpperCase()}</span></button>
         </div></div>
         {!!physicsReport?.firstFailure&&<div className="anderson-hud" role="status">
           <span>First failure · {physicsReport.firstFailure.name}</span>
@@ -1141,16 +1157,16 @@ function App() {
           <IconButton label="Focus selection" onClick={() => scene.current?.focus()}><Focus /></IconButton>
           <IconButton label="Reset camera" onClick={() => scene.current?.reset()}><Maximize /></IconButton></div>
         {camera&&<div className="camera-bars">
-          {view!=="Walk"&&<ValueBar label="Zoom" value={camera.zoom} min={12} max={1800} unit="%" step={5} map="log" exact={false} change={value=>scene.current?.setCameraValue("zoom",value)} />}
+          {cameraView!=="Walk"&&<ValueBar label="Zoom" value={camera.zoom} min={12} max={1800} unit="%" step={5} map="log" exact={false} change={value=>scene.current?.setCameraValue("zoom",value)} />}
           <details><summary>Camera</summary>
-            {view!=="Walk"&&<ValueBar label="Camera zoom" value={camera.zoom} min={12} max={1800} unit="%" step={5} map="log" change={value=>scene.current?.setCameraValue("zoom",value)} />}
-            {(["panX","panY","panZ","yaw","pitch"] as const).filter(key=>view==="Walk"?key==="yaw"||key==="pitch":view==="Plan"||view==="Front"||view==="Side"?key.startsWith("pan"):true).map(key=>
+            {cameraView!=="Walk"&&<ValueBar label="Camera zoom" value={camera.zoom} min={12} max={1800} unit="%" step={5} map="log" change={value=>scene.current?.setCameraValue("zoom",value)} />}
+            {(["panX","panY","panZ","yaw","pitch"] as const).filter(key=>["Plan","Front","Side"].includes(cameraView)?key.startsWith("pan"):true).map(key=>
               <ValueBar key={key} label={{panX:"Pan X",panY:"Pan height",panZ:"Pan Z",yaw:"Look left or right",pitch:"Look up or down"}[key]}
                 value={camera[key]*(key.startsWith("pan")&&units==="cm"?100:1)} unit={key.startsWith("pan")?units:"°"}
                 step={key.startsWith("pan")?(units==="cm"?1:.01):1} change={value=>scene.current?.setCameraValue(key,value/(key.startsWith("pan")&&units==="cm"?100:1))} />)}
           </details>
         </div>}
-        <div className="viewport-tip">{view === "Walk" ? "WASD to walk · drag to look" : "Scroll to zoom · right-drag to pan"}</div>
+        <div className="viewport-tip">WASD to move · Q/E up/down{cameraView === "Walk" ? " · drag to look" : ""}</div>
       </section>
       <WorkspacePanel ui={panelUI} side="inspector">{scope.wholeBuilding ? <aside className="right-panel" aria-label="Inspector"><div className="inspector-head"><h2>Whole building</h2></div><p className="preview-copy">Return to editing to change floors or objects.</p></aside> : <Inspector design={assetMap.get(active?.assetId??"")} project={project} displayed={displayed} activeFloor={activeLevel.id} selection={selection} parts={partList.id === active?.id ? partList.list : []} units={units}
         previewEdit={item=>previewIntent(item?{kind:"entity",item}:undefined)} previewPlot={plot=>preview(plot?{base:project,result:{...project,plot}}:undefined)}
@@ -1166,9 +1182,9 @@ function App() {
 
     <footer className="statusbar" data-dirty={dirty}>
       <div><span className="status-indicator" /><span>{saveState}</span><span className="status-divider" /><Layers3 /><strong>{scope.wholeBuilding?"Whole building":activeLevel.name}</strong><span>{project.entities.length} items</span></div>
-      <div><span className="coordinates">{cursor}</span><button className="secondary-button" aria-pressed={grid} onClick={() => setGrid(!grid)}><Magnet /> Snap</button>
-        <button className="secondary-button" aria-pressed={showGrid} onClick={() => setShowGrid(!showGrid)}><Grid2X2 /> Grid</button>
-        <button className="secondary-button" onClick={() => openDialog("preferences")} aria-label="Placement settings">Settings</button></div>
+      <div><span className="coordinates">{cursor}</span><button className="secondary-button" aria-pressed={grid} onClick={() => changeSettings({grid:!grid})}><Magnet /> Snap</button>
+        <button className="secondary-button" aria-pressed={showGrid} onClick={() => changeSettings({showGrid:!showGrid})}><Grid2X2 /> Grid</button>
+        <button className="secondary-button" onClick={() => openDialog("preferences")}>Settings</button></div>
     </footer>
 
     <input ref={filePackage} type="file" className="sr-only" accept=".zip" tabIndex={-1} aria-label="Import project package" onChange={event => {
@@ -1300,32 +1316,50 @@ function App() {
       <label className="field">Model folder<input ref={modelFolder} type="file" multiple aria-label="Model folder" onChange={event => showModelFiles(event.target.files)} /></label>
       {modelPaths.length > 0 && <label className="field">Entry model<select value={modelEntry} onChange={event => setModelEntry(event.target.value)}>{modelPaths.map(path => <option key={path}>{path}</option>)}</select></label>}
     </ModalFrame>}
-    {(modal === "preferences" || modal === "fill") && <ModalFrame title={modal === "fill" ? "Tile selected room" : "Placement settings"} close={() => setModal(undefined)}
+    {(modal === "preferences" || modal === "fill") && <ModalFrame title={modal === "fill" ? "Tile selected room" : "Settings"} zoomKey={modal === "preferences" ? "Placement settings" : undefined} close={() => setModal(undefined)}
       footer={<button className="primary-button" onClick={() => modal === "fill" ? fillTiles() : setModal(undefined)}>{modal === "fill" ? "Fill with tiles" : "Done"}</button>}>
       {modal === "preferences" && <>
-        <label className="field">Measurement units<select value={units} onChange={event => setUnits(event.target.value as "m" | "cm")}><option value="m">Meters</option><option value="cm">Centimeters</option></select></label>
-        <label className="field"><input type="checkbox" checked={grid} onChange={event => setGrid(event.target.checked)} /> Snap to grid</label>
-        <label className="field"><input type="checkbox" checked={angle} onChange={event => setAngle(event.target.checked)} /> Snap rotation</label>
+        <div className="settings-modes">
+          <label className="settings-mode"><span><strong>Night</strong><small id="night-setting-help">Scene lighting for this project</small></span>
+            <input type="checkbox" role="switch" aria-label="Night" aria-describedby="night-setting-help" checked={night} disabled={scope.wholeBuilding} onChange={toggleNight} /></label>
+          <label className="settings-mode"><span><strong>Dark</strong><small id="dark-setting-help">Editor and Library appearance</small></span>
+            <input type="checkbox" role="switch" aria-label="Dark" aria-describedby="dark-setting-help" checked={dark} onChange={event => changeSettings({dark:event.target.checked})} /></label>
+        </div>
+        <h3 className="settings-heading">Placement</h3>
+        <label className="field">Measurement units<select value={units} onChange={event => changeSettings({units:event.target.value as "m" | "cm"})}><option value="m">Meters</option><option value="cm">Centimeters</option></select></label>
+        <label className="field"><input type="checkbox" checked={grid} onChange={event => changeSettings({grid:event.target.checked})} /> Snap to grid</label>
+        <label className="field"><input type="checkbox" checked={angle} onChange={event => changeSettings({angle:event.target.checked})} /> Snap rotation</label>
         <ValueBar label="Grid spacing" unit={units} value={gridStep*(units==="cm"?100:1)} step={units==="cm"?1:.01}
-          min={units==="cm"?1:.01} max={units==="cm"?500:5} map="log" change={value=>setGridStep(value/(units==="cm"?100:1))} />
-        <ValueBar label="Rotation snap" unit="°" value={angleStep*180/Math.PI} min={1} max={90} step={1} change={value=>setAngleStep(value*Math.PI/180)} />
-        <label className="field"><input type="checkbox" checked={surface} onChange={event => setSurface(event.target.checked)} /> Snap placement to surfaces</label>
-        <label className="field"><input type="checkbox" checked={guides} onChange={event => setGuides(event.target.checked)} /> Show alignment guides</label>
+          min={units==="cm"?1:.01} max={units==="cm"?500:5} map="log"
+          preview={value=>setSettingsPreview(value===undefined?undefined:{gridStep:value/(units==="cm"?100:1)})} change={value=>changeSettings({gridStep:value/(units==="cm"?100:1)})} />
+        <ValueBar label="Rotation snap" unit="°" value={angleStep*180/Math.PI} min={1} max={90} step={1}
+          preview={value=>setSettingsPreview(value===undefined?undefined:{angleStep:value*Math.PI/180})} change={value=>changeSettings({angleStep:value*Math.PI/180})} />
+        <label className="field"><input type="checkbox" checked={surface} onChange={event => changeSettings({surface:event.target.checked})} /> Snap placement to surfaces</label>
+        <label className="field"><input type="checkbox" checked={guides} onChange={event => changeSettings({guides:event.target.checked})} /> Show alignment guides</label>
+        <h3 className="settings-heading">Default tile dimensions</h3>
       </>}
       {modal === "fill" && <><p>Create editable tiles inside {singleRoom?.name}. Existing unlocked flooring in that room is replaced.</p>
         <label className="field">Tile finish<select value={floor} onChange={event => setFloor(event.target.value)}>{["Ceramic tile", "Porcelain", "Marble", "Granite", "Wood flooring", "Hardwood", "Laminate", "Vinyl", "Concrete", "Terrazzo", "Carpet", "Stone", "Mosaic", "Modern pattern", "Traditional tile", "Outdoor paving"].map(value => <option key={value}>{value}</option>)}</select></label></>}
-      <div className="fields three">{["Tile width", "Tile thickness", "Tile length"].map((label, i) =>
-        <ValueBar key={label} label={label} min={units==="cm"?1:.01} max={units==="cm"?1000:10} map="log" value={tile[i] * (units === "cm" ? 100 : 1)} unit={units}
-          change={value => setTile(apply(tile, i, safeDimension(value / (units === "cm" ? 100 : 1))) as Vec3)} />)}</div>
+      <div className="fields three">{["Tile width", "Tile thickness", "Tile length"].map((label, i) => {
+        const factor=units==="cm"?100:1;
+        const size=modal==="preferences"?defaultTile:fillTile;
+        const adjusted=(value:number)=>apply(size,i,safeDimension(value/factor)) as Vec3;
+        return <ValueBar key={label} label={label} min={.01*factor} max={10*factor} map="log" value={size[i]*factor} unit={units}
+          preview={modal==="preferences"?value=>setSettingsPreview(value===undefined?undefined:{tile:adjusted(value)}):undefined}
+          change={value=>modal==="preferences"?changeSettings({tile:adjusted(value)}):setFillTile(adjusted(value))} />;
+      })}</div>
     </ModalFrame>}
     {modal === "help" && <ModalFrame title="Editor controls" close={() => setModal(undefined)}>
       <button type="button" className="secondary-button block-button" onClick={()=>openDialog("guide")}>Start Here</button>
       <p>Drag furniture into the scene or select a design and click a placement point. Use Layers to find hidden or overlapping items.</p>
-      <div className="shortcuts"><span>V · Select</span><span>W · Draw wall</span><span>R · Rotate</span><span>F · Focus</span><span>Ctrl+S · Save</span><span>Ctrl+Z · Undo</span><span>Ctrl+Shift+Z · Redo</span><span>Ctrl+D · Duplicate</span><span>Ctrl+C / Ctrl+V · Copy / paste</span><span>Delete · Remove</span><span>Esc · Cancel</span><span>WASD · Walk mode</span></div>
+      <div className="shortcuts"><span>WASD · Move camera</span><span>Q / E · Raise / lower camera</span><span>Arrow keys · Move in Walk</span><span>V · Select</span><span>Shift+W · Draw wall</span><span>R · Rotate</span><span>F · Focus</span><span>Ctrl+S · Save</span><span>Ctrl+Z · Undo</span><span>Ctrl+Shift+Z · Redo</span><span>Ctrl+D · Duplicate</span><span>Ctrl+C / Ctrl+V · Copy / paste</span><span>Delete · Remove</span><span>Esc · Cancel</span></div>
     </ModalFrame>}
     {message && <div className={"toast" + (message.error ? " is-error" : "")} role={message.error ? "alert" : "status"}>{message.error ? <CircleHelp /> : <Check />}<span>{message.text}</span><IconButton label="Dismiss message" onClick={() => setMessage(undefined)}><X /></IconButton></div>}
   </main>;
 }
 
-void initializePreferences().finally(()=>createRoot(document.getElementById("root")!).render(<App />));
+void initializePreferences().finally(()=>{
+  document.documentElement.dataset.theme=readEditorSettings().dark?"dark":"light";
+  createRoot(document.getElementById("root")!).render(<App />);
+});
 

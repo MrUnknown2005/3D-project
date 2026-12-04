@@ -598,7 +598,6 @@ try {
   };
   const saveTemplate = async name => {
     const saved = page.getByText("Saved " + name + ".", {exact:true});
-    if (await saved.isVisible()) await page.getByRole("button",{name:"Dismiss message",exact:true}).click();
     const [request] = await Promise.all([
       page.waitForResponse(response => response.request().method()==="PUT" && response.url().startsWith(url+"/api/projects/") &&
         response.request().postDataJSON().name===name),

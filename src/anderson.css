@@ -20,7 +20,7 @@
 .compass { pointer-events:auto; display:flex; gap:2px; padding:3px; border-radius:6px;
   background:var(--overlay); box-shadow:0 2px 6px #33291b25; }
 .compass button { min-width:24px; height:26px; color:var(--overlay-ink); background:transparent; padding:0 3px; }
-.compass button[aria-pressed=true] {background:#f1d7c8;color:#763f2e;border-color:#d1ae9d;}
+.compass button[aria-pressed=true] {background:var(--accent-bg);color:var(--accent-hover);border-color:var(--accent);}
 .viewport-top .view-cube {position:static;inset:auto;margin-left:auto;}
 .solar-controls {padding-bottom:12px; margin-bottom:12px; border-bottom:1px solid var(--line);}
 .solar-clock-label {display:flex;align-items:center;justify-content:space-between;padding-bottom:7px;}
@@ -30,8 +30,8 @@
 .solar-playback {display:flex;align-items:end;justify-content:space-between;gap:8px;}
 .solar-playback .field {margin:0;}
  .anderson-hud {position:absolute;left:12px;bottom:72px;z-index:3;display:flex;align-items:center;gap:8px;
-  padding:5px 8px;color:#673b29;background:#f9e5d5;border-radius:7px;font-size:11px;box-shadow:0 2px 6px #34231626;}
-.anderson-hud button {color:#673b29;background:#fff3e9;}
+  padding:5px 8px;color:var(--notice-ink);background:var(--notice);border-radius:7px;font-size:11px;box-shadow:0 2px 6px #34231626;}
+.anderson-hud button {color:var(--overlay-ink);background:var(--overlay);}
 .anderson-report {display:grid;gap:8px;margin-top:10px;}
 .anderson-report > div {border:1px solid var(--line);border-radius:7px;padding:7px 10px;}
 .anderson-report p {margin:1px 0 6px;}

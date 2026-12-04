@@ -31,6 +31,7 @@ export type SceneState = {
   yaw: number; points: Point[]; showGrid: boolean;
   floorScope:FloorScope; gridStep:number; angleStep:number; units:"m"|"cm";
   gardenSurface?:string; gardenScale:number; pauseMotion:boolean; solarPlaying?:boolean; solarSpeed?:number;
+  navigationBlocked?: boolean;
 };
 export type Cardinal="North"|"East"|"South"|"West";
 export type CameraValues={heading:number;zoom:number;panX:number;panY:number;panZ:number;yaw:number;pitch:number};
@@ -52,6 +53,8 @@ type Handlers = {
 
 const xyz = (v: T.Vector3 | T.Euler): Vec3 => [v.x, v.y, v.z];
 const up = new T.Vector3(0, 1, 0);
+const movementKeys = new Set(["w", "a", "s", "d", "q", "e"]);
+const walkArrows = new Set(["arrowup", "arrowdown", "arrowleft", "arrowright"]);
 
 
 export class SceneView {
@@ -95,6 +98,8 @@ export class SceneView {
   private readonly events = new AbortController();
   private readonly ray = new T.Raycaster();
   private readonly keys = new Set<string>();
+  private readonly cameraForward = new T.Vector3();
+  private readonly cameraMotion = new T.Vector3();
   private readonly items = new Map<string, LiveItem>();
   private readonly bounds = new Map<string, T.Box3>();
   private readonly materials = new Materials(() => this.invalidate(),
@@ -182,7 +187,10 @@ export class SceneView {
     const events = { signal: this.events.signal };
     canvas.addEventListener("webglcontextlost",event=>{event.preventDefault();handlers.failure("3D rendering paused","The graphics context was lost. Retry rendering from Project Check.");},events);
     canvas.addEventListener("pointerdown", event => {
-      if (event.button === 0) this.pressed = [event.clientX, event.clientY];
+      if (event.button === 0) {
+        canvas.focus({ preventScroll: true });
+        this.pressed = [event.clientX, event.clientY];
+      }
     }, events);
     canvas.addEventListener("pointerup", event => {
       if (event.button !== 0 || !this.pressed) return;
@@ -206,16 +214,18 @@ export class SceneView {
       }
       if (!this.dragging) this.preview(event.clientX, event.clientY, this.state?.armed);
     }, events);
-    canvas.addEventListener("pointerleave", () => this.clearPreview(), events);
-    document.addEventListener("visibilitychange",()=>{ if(!document.hidden)this.invalidate(); },events);
+    canvas.addEventListener("pointerleave", () => { this.lastPointer = undefined; this.clearPreview(); }, events);
+    document.addEventListener("visibilitychange",()=>{ if(document.hidden)this.keys.clear();else this.invalidate(); },events);
     this.reducedMotion.addEventListener("change",()=>this.refreshWeather(),events);
     canvas.addEventListener("pointercancel",()=>this.cancelGesture(),events);
     canvas.addEventListener("dblclick", () => this.handlers.finish(), events);
     canvas.addEventListener("keydown", event => {
-      if (this.state?.view !== "Walk" || this.state.floorScope.wholeBuilding || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
-      if (["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(event.key.toLowerCase())) {
+      const key = event.key.toLowerCase();
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || key === "w" && event.shiftKey ||
+          !this.state || this.state.navigationBlocked || this.dragging || this.activeHandleCancel) return;
+      if (movementKeys.has(key) || this.cameraView === "Walk" && walkArrows.has(key)) {
         event.preventDefault();
-        this.keys.add(event.key.toLowerCase());
+        if (!event.repeat) this.keys.add(key);
         this.invalidate();
       }
     }, events);
@@ -229,6 +239,7 @@ export class SceneView {
     const old=this.state;
     const oldHeight=this.elevation;
     this.state=state;
+    if (state.navigationBlocked || old?.project.id !== state.project.id) this.keys.clear();
     if(!old||old.project.id!==state.project.id||old.project.lighting?.hour!==state.project.lighting?.hour||old.project.lighting?.time!==state.project.lighting?.time){
       this.solarHour=state.project.lighting?.hour??dayHour(state.project.lighting?.time);this.reportedSolar=-1;
     }
@@ -297,6 +308,10 @@ export class SceneView {
 
   private changeView(view:View) { this.changeViewForHeight(view,this.elevation); }
 
+  private get cameraView(): View {
+    return this.state?.floorScope.wholeBuilding ? "Perspective" : this.state?.view ?? "Perspective";
+  }
+
   private changeViewForHeight(view:View,height:number) {
     this.keys.clear();
     this.camera = view === "Perspective" || view === "Walk" ? this.perspective : this.ortho;
@@ -350,10 +365,10 @@ export class SceneView {
   }
 
   private cameraValues():CameraValues{
-    const walk=this.state?.view==="Walk"&&!this.state.floorScope.wholeBuilding;
+    const walk=this.cameraView==="Walk";
     const target=walk?this.camera.position:this.controls.target;
     const offset=this.camera.position.clone().sub(this.controls.target);
-    const heading=this.state?.view==="Plan"&&!this.state.floorScope.wholeBuilding?this.planHeading:
+    const heading=this.cameraView==="Plan"?this.planHeading:
       ((T.MathUtils.radToDeg(walk?-this.camera.rotation.y:Math.atan2(-offset.x,offset.z)))+360)%360;
     return {heading,zoom:this.camera instanceof T.OrthographicCamera?this.camera.zoom*100:1800/Math.max(.55,offset.length()),
       panX:target.x,panY:target.y-this.elevation,panZ:target.z,
@@ -368,9 +383,13 @@ export class SceneView {
       else this.camera.position.sub(this.controls.target).setLength(T.MathUtils.clamp(1800/value,.55,135)).add(this.controls.target);
     }else if(key==="panX"||key==="panY"||key==="panZ"){
       const axis=key==="panX"?"x":key==="panY"?"y":"z";
-      const offset=value+(axis==="y"?this.elevation:0)-this.controls.target[axis];
-      this.controls.target[axis]+=offset;this.camera.position[axis]+=offset;
-    }else if(this.state?.view==="Walk"){
+      const coordinate=value+(axis==="y"?this.elevation:0);
+      if (this.cameraView === "Walk") this.camera.position[axis] = coordinate;
+      else {
+        this.camera.position[axis] += coordinate - this.controls.target[axis];
+        this.controls.target[axis] = coordinate;
+      }
+    }else if(this.cameraView==="Walk"){
       if(key==="yaw")this.camera.rotation.y=T.MathUtils.degToRad(value);
       else this.camera.rotation.x=T.MathUtils.clamp(T.MathUtils.degToRad(value),-1.44,1.44);
     }else{
@@ -997,18 +1016,58 @@ export class SceneView {
     if (!this.frame && !this.events.signal.aborted) this.frame = requestAnimationFrame(this.draw);
   }
 
+  private moveCamera(delta: number) {
+    const view = this.cameraView;
+    const walk = view === "Walk";
+    const forward = Number(this.keys.has("w") || walk && this.keys.has("arrowup")) -
+      Number(this.keys.has("s") || walk && this.keys.has("arrowdown"));
+    const side = Number(this.keys.has("d") || walk && this.keys.has("arrowright")) -
+      Number(this.keys.has("a") || walk && this.keys.has("arrowleft"));
+    const rise = Number(this.keys.has("q")) - Number(this.keys.has("e"));
+    const length = Math.hypot(forward, side, rise);
+    if (length === 0) return false;
+    const speed = Math.min(.05, delta) * 2.7 / length;
+    const direction = this.cameraForward;
+    if (view === "Plan") {
+      const heading = T.MathUtils.degToRad(this.planHeading);
+      direction.set(Math.sin(heading), 0, -Math.cos(heading));
+    } else {
+      this.camera.getWorldDirection(direction);
+      direction.setY(0).normalize();
+    }
+    const fixedElevation = view === "Front" || view === "Side";
+    const offset = this.cameraMotion.set(-direction.z * side, view === "Plan" ? 0 : rise, direction.x * side);
+    if (!fixedElevation) offset.addScaledVector(direction, forward);
+    offset.multiplyScalar(speed);
+    this.camera.position.add(offset);
+    if (!walk) this.controls.target.add(offset);
+
+    if (this.camera instanceof T.OrthographicCamera && (view === "Plan" || fixedElevation)) {
+      // Orthographic views need a scale change to show movement perpendicular to the screen.
+      const step = (view === "Plan" ? -rise : forward) * speed;
+      if (step) {
+        const distance = this.camera.position.distanceTo(this.controls.target);
+        const next = T.MathUtils.clamp(distance - step, this.controls.minDistance, this.controls.maxDistance);
+        if (view === "Plan") this.camera.position.y += next - distance;
+        else this.camera.position.addScaledVector(direction, distance - next);
+        this.camera.zoom = T.MathUtils.clamp(this.camera.zoom * distance / next, this.controls.minZoom, this.controls.maxZoom);
+        this.camera.updateProjectionMatrix();
+      }
+    }
+    return true;
+  }
+
   private draw = (time: number) => {
     this.frame = 0;
-    if (this.state?.view === "Walk" && !this.state.floorScope.wholeBuilding && this.keys.size) {
-      const speed = Math.min(.05, (time - this.frameTime) / 1000) * 2.7;
-      const forward = Number(this.keys.has("w") || this.keys.has("arrowup")) - Number(this.keys.has("s") || this.keys.has("arrowdown"));
-      const side = Number(this.keys.has("d") || this.keys.has("arrowright")) - Number(this.keys.has("a") || this.keys.has("arrowleft"));
-      const yaw = this.camera.rotation.y;
-      this.camera.position.x += (Math.cos(yaw) * side - Math.sin(yaw) * forward) * speed;
-      this.camera.position.z += (-Math.sin(yaw) * side - Math.cos(yaw) * forward) * speed;
-      this.invalidate();
-    } else if (this.controls.enabled && this.controls.update()) this.invalidate();
     const delta=this.frameTime?(time-this.frameTime)/1000:0;
+    if (this.dragging || this.activeHandleCancel) this.keys.clear();
+    const moved = this.keys.size > 0 && this.moveCamera(delta || 1 / 60);
+    const orbitChanged = this.controls.enabled && this.controls.update();
+    if (this.keys.size || orbitChanged) this.invalidate();
+    if (moved) {
+      this.camera.updateMatrixWorld();
+      if (this.lastPointer && this.cameraView !== "Walk") this.preview(...this.lastPointer, this.state?.armed);
+    }
     this.frameTime = time;
     const motion=!document.hidden&&this.weather.frame(time,delta);
     const state=this.state;
@@ -1028,7 +1087,7 @@ export class SceneView {
     const canvas=this.renderer.domElement;
     if(canvas.dataset.motion!==(motion?"active":"still"))canvas.dataset.motion=motion?"active":"still";
     if(motion)this.invalidate();
-    if (this.state) this.lighting.prioritize(this.state.selected, this.state.view === "Walk" ? this.camera.position : this.controls.target);
+    if (this.state) this.lighting.prioritize(this.state.selected, this.cameraView === "Walk" ? this.camera.position : this.controls.target);
     this.renderer.render(this.scene, this.camera);
     this.refreshHandles();
     this.refreshObjectAnchor();
