@@ -29,6 +29,8 @@ import { apply, chooseFlooring, copyEntities, entity, fitsWallAttachment, fitsPe
   type AssetInfo, type Entity, type Point, type Project, type Vec3 } from "./model";
 import { CatalogPanel, IconButton, Inspector, dragType } from "./panels";
 import { ValueBar } from "./panel-fields";
+import { ObjectControls, type ObjectAnchorChannel } from "./object-controls";
+import { canEditObject, type ObjectEditView } from "./object-transform";
 import { api, catalogItem, preciseAsset, retryMeasurements, type ProjectInfo } from "./project-api";
 import { SceneView, type Gizmo, type Hit, type SceneState, type Tool, type View, type CameraValues, type Cardinal } from "./scene";
 import { fixtureAsset, type PartInfo } from "./render-items";
@@ -39,6 +41,7 @@ import "./editing.css";
 import "./workspace-panels.css";
 import "./garden-weather.css";
 import "./anderson.css";
+import "./object-controls.css";
 import { PanelToggle, SectionZoom, useSectionZoom, useWorkspacePanels, WorkspacePanel } from "./workspace-panels";
 
 
@@ -135,6 +138,8 @@ function App() {
   const [renderAttempt,setRenderAttempt]=useState(0);
   const [camera,setCamera]=useState<CameraValues>();
   const [selected, setSelected] = useState<string[]>([]);
+  const [objectEdit,setObjectEdit]=useState<ObjectEditView>();
+  const objectAnchor=useRef<ObjectAnchorChannel>({});
   const [partList, setParts] = useState<{ id: string; list: PartInfo[] }>({ id: "", list: [] });
   const [view, setView] = useState<View>("Perspective");
   useEffect(()=>{if(view==="Walk")stage.current?.querySelector("canvas")?.focus({preventScroll:true});},[view]);
@@ -184,6 +189,8 @@ function App() {
   const selectionIds=useMemo(()=>selection.map(item=>item.id),[selection]);
   const singleRoom = selection.find(item => item.kind === "room");
   const active = selection.length === 1 ? selection[0] : undefined;
+  const viewportEdit=active&&objectEdit?.id===active.id&&canEditObject(active,assetMap.get(active.assetId??"")?.mount)&&
+    !modal&&!scope.wholeBuilding&&tool==="Select"&&!armed&&!dragged&&view!=="Walk"?objectEdit:undefined;
   const floorStamp=buildChoice?.kind==="floor-shape"?floorShapes.find(item=>item.id===buildChoice.shape):undefined;
   const levelsByHeight=[...project.levels].sort((a,b)=>a.elevation-b.elevation);
   const belowActive=levelsByHeight[levelsByHeight.findIndex(level=>level.id===active?.levelId)-1]?.id;
@@ -266,7 +273,7 @@ function App() {
   };
   const commitIntent=(intent:EditIntent)=>{
     const before=draftRef.current;
-    const result=before?.base===project ? {project:before.result} : applyEdit(project,intent,editable,false);
+    const result=before?.base===project ? {project:before.result,reason:before.result===project?before.reason:undefined} : applyEdit(project,intent,editable,false);
     preview();
     if(result.reason) notify(result.reason,true);
     return commit(current=>current===project?result.project:current);
@@ -289,15 +296,17 @@ function App() {
     } : current);
   };
 
-  const cancel = () => { setHover(current=>({...current,hint:undefined,blocked:false,overlap:false}));preview(); scene.current?.cancelGesture(); setWindowPreset(undefined); setBuildChoice(undefined); setMountedAsset(undefined); setTool("Select"); setPoints([]); setGardenSurface(undefined); setGardenScale(1); setArmed(undefined); setDragged(undefined); setYaw(0); scene.current?.clearPreview(); };
-  const select = (id?: string, multiple = false, expandGroup = true) => {
+  const cancel = () => { setObjectEdit(undefined);setHover(current=>({...current,hint:undefined,blocked:false,overlap:false}));preview(); scene.current?.cancelGesture(); setWindowPreset(undefined); setBuildChoice(undefined); setMountedAsset(undefined); setTool("Select"); setPoints([]); setGardenSurface(undefined); setGardenScale(1); setArmed(undefined); setDragged(undefined); setYaw(0); scene.current?.clearPreview(); };
+  const select = (id?: string, multiple = false, expandGroup = true, fromCanvas = false) => {
     if (scope.wholeBuilding) return;
-    if (!id) { if (!multiple) setSelected([]); return; }
+    if (!id) { if (!multiple) {setSelected([]);setObjectEdit(undefined);} return; }
     const chosen=project.entities.find(item=>item.id===id);
     if(!chosen || !editable.has(chosen.levelId))return;
     if(view==="Plan" && chosen.levelId!==scope.activeId && !multiple) setFloorScope({activeId:chosen.levelId,secondaryId:scope.activeId});
     const group = expandGroup ? project.entities.find(item => item.id === id)?.groupId : undefined;
     const ids = group ? project.entities.filter(item => item.groupId === group && !item.hidden && editable.has(item.levelId)).map(item => item.id) : [id];
+    const quick=fromCanvas&&!multiple&&ids.length===1&&canEditObject(chosen,assetMap.get(chosen.assetId??"")?.mount);
+    setObjectEdit(current=>quick?(current?.id===id?current:{id}):undefined);
     setSelected(current => !multiple ? ids : ids.every(item => current.includes(item))
       ? current.filter(item => !ids.includes(item))
       : [...new Set([...current, ...ids])]);
@@ -494,7 +503,7 @@ function App() {
   };
   const pick = (hit: Hit, multiple: boolean) => {
     if(scope.wholeBuilding)return;
-    if (tool === "Select") { select(hit.id, multiple); return; }
+    if (tool === "Select") { select(hit.id, multiple, true, true); return; }
     const target = project.entities.find(item => item.id === hit.id);
     if (tool === "Balcony") { if (mountedAsset) mountBalcony(mountedAsset,hit); return; }
     if (tool === "Cover") {
@@ -707,6 +716,7 @@ function App() {
         gesture: (...args) => sceneCallbacks.current.gesture(...args),
         placement: (...args) => sceneCallbacks.current.placement(...args),
         camera: setCamera,
+        objectAnchor: point=>{objectAnchor.current.value=point;objectAnchor.current.refresh?.();},
         solar:setPreviewSolar,
         failure:(title,detail,id)=>recordIssue({id:id??title,title,detail,action:title.includes("render")?"render":"assets"}),
         assetRecovered:clearIssue,
@@ -723,8 +733,8 @@ function App() {
     return () => {scene.current?.dispose();scene.current=null;};
   }, [renderAttempt]);
   const fitPreview=modal==="fitWallTops"&&active?.kind==="floor"?active.levelId:undefined;
-  const update = useMemo<SceneState>(() => ({ project: displayed, selected:selectionIds, view:fitPreview&&view==="Plan"?"Perspective":view, tool, gizmo, grid, angle, surface, guides, armed, yaw, points, showGrid, floorScope:fitPreview?{activeId:fitPreview,secondaryId:belowActive}:scope,gridStep,angleStep,units,gardenSurface,gardenScale,pauseMotion,solarPlaying,solarSpeed }),
-    [displayed, selectionIds, view, tool, gizmo, grid, angle, surface, guides, armed, yaw, points, showGrid,scope,gridStep,angleStep,units,gardenSurface,gardenScale,pauseMotion,solarPlaying,solarSpeed,fitPreview,belowActive]);
+  const update = useMemo<SceneState>(() => ({ project: displayed, selected:selectionIds, view:fitPreview&&view==="Plan"?"Perspective":view, tool, gizmo, objectEdit:viewportEdit, grid, angle, surface, guides, armed, yaw, points, showGrid, floorScope:fitPreview?{activeId:fitPreview,secondaryId:belowActive}:scope,gridStep,angleStep,units,gardenSurface,gardenScale,pauseMotion,solarPlaying,solarSpeed }),
+    [displayed, selectionIds, view, tool, gizmo, viewportEdit, grid, angle, surface, guides, armed, yaw, points, showGrid,scope,gridStep,angleStep,units,gardenSurface,gardenScale,pauseMotion,solarPlaying,solarSpeed,fitPreview,belowActive]);
   useEffect(() => scene.current?.update(update), [update,renderAttempt]);
 
   const setProject = (input: Project, saved: boolean, updatedAt?:string) => {
@@ -948,7 +958,7 @@ function App() {
         if (modal) setModal(undefined);
         else if (projectMenu) setProjectMenu(false);
         else if (armed || tool !== "Select") cancel();
-        else setSelected([]);
+        else {setSelected([]);setObjectEdit(undefined);}
         return;
       }
       const element = event.target as HTMLElement | null;
@@ -1121,6 +1131,11 @@ function App() {
         </details>}
         {(draft?.reason||hover.hint||((armed||dragged)&&hover.overlap))&&!scope.wholeBuilding&&
           <div className={"overlap-notice"+(hover.blocked||draft?.reason?"":" placement-measure")} role="status">{draft?.reason??hover.hint??"Overlaps an existing item"}</div>}
+        {viewportEdit&&active&&<ObjectControls key={active.id} item={active} shown={displayed.entities.find(item=>item.id===active.id)??active}
+          project={project} displayed={displayed} action={viewportEdit.action} units={units}
+          gridStep={grid?gridStep:undefined} angleStep={angle?angleStep*180/Math.PI:undefined} anchor={objectAnchor.current}
+          choose={action=>{preview();setObjectEdit({id:active.id,action});}}
+          preview={previewIntent} commit={commitIntent}/>}
         <div className="zoom-tools"><IconButton label="Zoom in" onClick={() => scene.current?.zoom(true)}><Plus /></IconButton>
           <IconButton label="Zoom out" onClick={() => scene.current?.zoom(false)}><Minus /></IconButton>
           <IconButton label="Focus selection" onClick={() => scene.current?.focus()}><Focus /></IconButton>

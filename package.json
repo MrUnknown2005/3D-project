@@ -7,7 +7,7 @@
     "build": "tsc --noEmit && vite build",
     "start": "node server.mjs",
     "test": "node --test test/*.test.*",
-    "test:browser": "node test/browser.mjs && node test/repairs-browser.mjs"
+    "test:browser": "node test/browser.mjs && node test/repairs-browser.mjs && node test/object-controls-browser.mjs"
   },
   "dependencies": {
     "fflate": "^0.8.2",

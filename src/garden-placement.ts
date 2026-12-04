@@ -69,8 +69,32 @@ export function containsPoint(ring:Point[],point:Point) {
   return inside;
 }
 
-function fitsOutline(item:Entity,supports:GardenSurface[]) {
-  const polygon=worldRings(item).map(close);
+function liftedFootprint(item:Entity):Point[][] {
+  if(Math.abs(item.rotation[0])+Math.abs(item.rotation[2])<1e-6)return worldRings(item);
+  const [width,height,depth]=item.size;
+  const rotation=new Euler(...item.rotation),points:Point[]=[];
+  for(const x of [-width/2,width/2])for(const z of [-depth/2,depth/2])for(const y of [0,height]){
+    const corner=new Vector3(x,y,z).applyEuler(rotation);
+    points.push([item.position[0]+corner.x,item.position[2]+corner.z]);
+  }
+  points.sort(([x,z],[a,b])=>x-a||z-b);
+  const half=(sorted:Point[])=>{
+    const edge:Point[]=[];
+    for(const p of sorted){
+      while(edge.length>=2){
+        const [a,b]=edge.slice(-2);
+        if((b[0]-a[0])*(p[1]-a[1])-(b[1]-a[1])*(p[0]-a[0])>1e-10)break;
+        edge.pop();
+      }
+      edge.push(p);
+    }
+    return edge.slice(0,-1);
+  };
+  return [[...half(points),...half([...points].reverse())]];
+}
+
+function fitsOutline(rings:Point[][],supports:GardenSurface[]) {
+  const polygon=rings.map(close);
   if(!polygon[0]?.length)return false;
   try {
     const outside=clipping.difference(polygon,...supports.map(surface=>[close(surface.outline)]));
@@ -83,18 +107,25 @@ function fitsOutline(item:Entity,supports:GardenSurface[]) {
 export function gardenFit(item:Entity,surfaces:GardenSurface[],assets:GardenAssets,snap=false):GardenFit {
   const ground=surfaces.find(surface=>!surface.deck);
   const isGround=ground?.levelId===item.levelId;
-  const wallMounted=assets.get(item.assetId??"")?.mount==="wall";
+  const mount=item.mount??assets.get(item.assetId??"")?.mount;
+  const wallMounted=mount==="wall";
+  const canLift=item.kind==="object"&&!wallMounted&&mount!=="ceiling"&&!item.wallId&&!item.roofId&&!item.ceilingId;
   const allowed=surfaces.filter(surface=>surface.levelId===item.levelId&&(isGround?!surface.deck:surface.deck));
   if(!allowed.length)return {reason:"Choose a balcony deck on this floor, or switch to Ground floor."};
   const ranked=allowed.slice().sort((a,b)=>Math.abs(item.position[1]-a.top)-Math.abs(item.position[1]-b.top));
+  const rings=canLift?liftedFootprint(item):worldRings(item);
   for(const surface of ranked){
     const coplanar=allowed.filter(other=>Math.abs(other.top-surface.top)<.008);
     const offset=item.position[1]-surface.top;
-    const reasonableHeight=wallMounted?offset>=-tolerance&&offset<=2.65:Math.abs(offset)<=tolerance;
-    if((snap&&!wallMounted||reasonableHeight)&&fitsOutline(item,coplanar))return {surface};
+    const reasonableHeight=wallMounted?offset>=-tolerance&&offset<=2.65:canLift?offset>=-tolerance:Math.abs(offset)<=tolerance;
+    if((snap&&!wallMounted||reasonableHeight)&&fitsOutline(rings,coplanar))return {surface};
   }
-  if(!ranked.some(surface=>Math.abs(item.position[1]-surface.top)<tolerance)&&!snap&&!wallMounted)
-    return {reason:isGround?"Keep this item at ground level.":"Keep this item on the balcony deck, at deck height."};
+  if(!snap&&!wallMounted){
+    if(canLift&&ranked.every(surface=>item.position[1]<surface.top-tolerance))
+      return {reason:isGround?"Keep this item above the ground.":"Keep this item above the balcony deck."};
+    if(!canLift&&!ranked.some(surface=>Math.abs(item.position[1]-surface.top)<tolerance))
+      return {reason:isGround?"Keep this item at ground level.":"Keep this item on the balcony deck, at deck height."};
+  }
   return {reason:isGround?"Keep the entire garden item inside the plot.":"The entire item must fit on a balcony deck. Resize it or choose a larger balcony."};
 }
 

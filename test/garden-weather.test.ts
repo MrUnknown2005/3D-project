@@ -24,7 +24,8 @@ test("garden checks use plot level and full footprint, even from the furniture c
   const {project,level}=upper();
   assert(isGardenAsset(pot));
   assert.equal(gardenFit(object(pot.id,2,0,0,.5,.6,.5,"ground"),gardenSurfaces(project),assets).reason,undefined);
-  assert(gardenFit(object(pot.id,2,.6,0,.5,.6,.5,"ground"),gardenSurfaces(project),assets).reason);
+  assert.equal(gardenFit(object(pot.id,2,.6,0,.5,.6,.5,"ground"),gardenSurfaces(project),assets).reason,undefined);
+  assert.match(gardenFit(object(pot.id,2,-.2,0,.5,.6,.5,"ground"),gardenSurfaces(project),assets).reason??"",/above the ground/);
   assert(gardenFit(patch("ground",0,8.8,0,1,.6),gardenSurfaces(project),assets).reason);
   const floor=entity("floor","Upper slab",[0,level.elevation,0],[8,.1,8],level.id);
   project.entities.push(floor,object("build-juliet",0,level.elevation,0,3,1,.3,level.id));

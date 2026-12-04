@@ -597,12 +597,15 @@ try {
     await page.getByRole("button",{name,exact:true}).waitFor();
   };
   const saveTemplate = async name => {
+    const saved = page.getByText("Saved " + name + ".", {exact:true});
+    if (await saved.isVisible()) await page.getByRole("button",{name:"Dismiss message",exact:true}).click();
     const [request] = await Promise.all([
       page.waitForResponse(response => response.request().method()==="PUT" && response.url().startsWith(url+"/api/projects/") &&
         response.request().postDataJSON().name===name),
       page.getByRole("button",{name:"Save project",exact:true}).click(),
     ]);
     assert.equal(request.status(),200);
+    await saved.waitFor();
     const { id } = request.request().postDataJSON();
     return JSON.parse(await readFile(join(fixture,"projects",id+".json"),"utf8"));
   };
@@ -736,6 +739,8 @@ try {
   await inspector.getByRole("button",{name:"Move or copy to floor",exact:true}).click();
   await page.getByLabel("Destination floor").selectOption("decor-3");
   await page.getByRole("button",{name:"Copy to floor",exact:true}).click();
+  await page.getByRole("dialog",{name:"Move or copy to floor",exact:true}).waitFor({state:"hidden"});
+  await page.locator(".viewport-floor").getByRole("button",{name:"Decor level 3",exact:true}).waitFor();
   assert.equal(await dimension("Position Y"),0);
   const decorSaved=await saveTemplate(decor.name);
   assert.equal(decorSaved.entities.filter(item=>item.name==="Chair on level 2").length,2);

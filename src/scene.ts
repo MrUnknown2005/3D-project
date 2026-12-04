@@ -9,6 +9,7 @@ import { Models, renderItem, slab, type LiveItem, type PartInfo } from "./render
 import { ringsEntity, roomOutline, type Entity, type Point, type Project, type Vec3 } from "./model";
 import { effectiveLevelId,getLevel,renderedLevelIds,type FloorScope } from "./levels";
 import type { EditIntent } from "./edit-gestures";
+import type { ObjectAnchor, ObjectEditView } from "./object-transform";
 import { storyJoins, tileSeams, type FloorJoin } from "./floor-joins";
 import { Lighting } from "./lighting";
 import { containsPoint,deckHeight,gardenSurfaces,hasDeck,isGardenAsset,type GardenSurface } from "./garden-placement";
@@ -25,7 +26,7 @@ export type Tool = "Select" | "Wall" | "Room" | "Tile" | "Floor" | "Garden" | "D
 export type Gizmo = "translate" | "rotate" | "scale";
 export type Hit = { position: Vec3; id?: string; offset?: number; elevation?: number; side?: -1 | 1; floorId?:string; gardenSurface?:string; yaw: number; overlap: boolean; snapId?:string; hint?:string; blocked?:boolean };
 export type SceneState = {
-  project: Project; selected: string[]; view: View; tool: Tool; gizmo: Gizmo;
+  project: Project; selected: string[]; view: View; tool: Tool; gizmo: Gizmo; objectEdit?:ObjectEditView;
   grid: boolean; angle: boolean; surface: boolean; guides: boolean; armed?: CatalogAsset;
   yaw: number; points: Point[]; showGrid: boolean;
   floorScope:FloorScope; gridStep:number; angleStep:number; units:"m"|"cm";
@@ -33,7 +34,7 @@ export type SceneState = {
 };
 export type Cardinal="North"|"East"|"South"|"West";
 export type CameraValues={heading:number;zoom:number;panX:number;panY:number;panZ:number;yaw:number;pitch:number};
-type Handle={key:string; label:string; at:T.Vector3; axis?:T.Vector3; intent:(distance:number,point:T.Vector3)=>EditIntent};
+type Handle={key:string; label:string; at:T.Vector3; axis?:T.Vector3; icon?:string; objectDrag?:boolean; intent:(distance:number,point:T.Vector3)=>EditIntent};
 type Handlers = {
   pick: (hit: Hit, multiple: boolean) => void;
   place: (asset: CatalogAsset, hit: Hit) => void;
@@ -42,6 +43,7 @@ type Handlers = {
   gesture:(phase:"preview"|"commit"|"cancel",intent?:EditIntent)=>void;
   placement:(hit:Hit,asset?:CatalogAsset)=>{reason?:string;size?:Vec3;sill?:number;trace?:Vec3[]};
   camera:(values:CameraValues)=>void;
+  objectAnchor:(point?:ObjectAnchor)=>void;
   solar:(hour:number)=>void;
   failure:(title:string,detail:string,id?:string)=>void;
   assetRecovered:(id:string)=>void;
@@ -82,6 +84,8 @@ export class SceneView {
   private gridLines = new T.GridHelper(100, 200, "#9ca89b", "#c4c9bc");
   private readonly proxy = new T.Object3D();
   private readonly placementLines=new T.Group();
+  private viewportSize={width:1,height:1};
+  private lastObjectAnchor="";
   private readonly handles=document.createElement("div");
   private readonly handleNodes=new Map<string,HTMLButtonElement>();
   private readonly floorPlane=new T.Plane(up,0);
@@ -265,10 +269,10 @@ export class SceneView {
     }
     this.gridLines.position.y=this.elevation+(this.elevation===0?-.003:.009);
     this.gridLines.visible=state.showGrid&&!state.floorScope.wholeBuilding;
-    if(old?.project!==state.project||old.selected!==state.selected||old.floorScope!==state.floorScope||old.view!==state.view||old.gizmo!==state.gizmo) this.sync();
+    if(old?.project!==state.project||old.selected!==state.selected||old.floorScope!==state.floorScope||old.view!==state.view||old.gizmo!==state.gizmo||old.objectEdit?.id!==state.objectEdit?.id) this.sync();
     const orbit=state.floorScope.wholeBuilding||["Perspective","Orthographic"].includes(state.view);
     this.controls.mouseButtons.LEFT=state.tool==="Select"&&!state.armed&&orbit?T.MOUSE.ROTATE:null;
-    this.gizmo.enabled=!state.floorScope.wholeBuilding&&!state.armed&&state.tool==="Select"&&state.view!=="Walk";
+    this.gizmo.enabled=!state.floorScope.wholeBuilding&&!state.armed&&state.tool==="Select"&&state.view!=="Walk"&&!state.objectEdit?.action;
     this.gizmo.getHelper().visible=this.gizmo.enabled&&Boolean(this.gizmo.object);
     this.gizmo.setMode(state.gizmo);
     this.gizmo.setTranslationSnap(state.grid?state.gridStep:null);
@@ -281,6 +285,7 @@ export class SceneView {
 
   private resize() {
     const width = Math.max(1, this.host.clientWidth), height = Math.max(1, this.host.clientHeight);
+    this.viewportSize={width,height};
     this.renderer.setSize(width, height, false);
     const aspect = width / height;
     this.perspective.aspect = aspect;
@@ -475,7 +480,7 @@ export class SceneView {
     this.clearLines(this.selection);
     for (const id of selected) {
       const box = this.bounds.get(id);
-      if (box && !box.isEmpty()) this.selection.add(new T.Box3Helper(box, "#e47650"));
+      if (box && !box.isEmpty()) this.selection.add(new T.Box3Helper(box, id===this.state?.objectEdit?.id?"#82da96":"#e47650"));
     }
     const active=selected.length===1?this.items.get(selected[0]):undefined;
     if(!this.dragging){
@@ -570,12 +575,50 @@ export class SceneView {
     }
   }
 
+  private refreshObjectAnchor(){
+    const id=this.state?.objectEdit?.id;
+    const box=id?this.bounds.get(id):undefined;
+    let anchor:ObjectAnchor|undefined;
+    if(id&&box&&!box.isEmpty()&&this.items.has(id)){
+      const {width,height}=this.viewportSize;
+      let left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity;
+      const projected=new T.Vector3();
+      for(const x of [box.min.x,box.max.x])for(const y of [box.min.y,box.max.y])for(const z of [box.min.z,box.max.z]){
+        projected.set(x,y,z).project(this.camera);
+        if(projected.z< -1||projected.z>1)continue;
+        const px=(projected.x+1)/2*width,py=(1-projected.y)/2*height;
+        left=Math.min(left,px);right=Math.max(right,px);top=Math.min(top,py);bottom=Math.max(bottom,py);
+      }
+      if(left<width&&right>0&&top<height&&bottom>0)anchor={
+        id,x:Math.round((Math.max(0,left)+Math.min(width,right))/2),
+        top:Math.round(Math.max(0,top)),bottom:Math.round(Math.min(height,bottom)),
+        width,height,dragging:!!this.activeHandleCancel,
+      };
+    }
+    const label=anchor?JSON.stringify(anchor):"";
+    if(label!==this.lastObjectAnchor){this.lastObjectAnchor=label;this.handlers.objectAnchor(anchor);}
+  }
+
   private refreshHandles(){
     const state=this.state;
     const live=state?.selected.length===1?this.items.get(state.selected[0]):undefined;
     const handles:Handle[]=[];
     if(state&&live&&!live.item.locked&&!state.floorScope.wholeBuilding&&state.tool==="Select"&&!state.armed&&state.view!=="Walk"){
       const item=live.item;
+      const action=state.objectEdit?.id===item.id?state.objectEdit.action:undefined;
+      if(action==="move"||action==="lift"&&state.view!=="Plan"){
+        const axis=action==="lift"?up:state.view==="Front"?new T.Vector3(1,0,0):state.view==="Side"?new T.Vector3(0,0,1):undefined;
+        const box=this.bounds.get(item.id);
+        const centerY=box&&!box.isEmpty()?(box.min.y+box.max.y)/2:item.position[1];
+        const at=new T.Vector3(item.position[0],centerY,item.position[2]);
+        handles.push({key:item.id+"-quick-"+action, label:action==="lift"?"Drag object up or down":"Drag object across floor",
+          at,axis,objectDrag:true,icon:action==="lift"?"↕":"✥", intent:(distance,point)=>{
+            const position=[...item.position] as Vec3;
+            if(axis)for(const component of [0,1,2] as const)position[component]+=axis.getComponent(component)*distance;
+            else {position[0]=point.x;position[2]=point.z;}
+            return {kind:"entity",item:{...item,position}};
+          }});
+      }
       if(item.wallId&&state.gizmo==="translate"&&state.view!=="Plan"){
         const host=this.items.get(item.wallId);
         if(host)for(const axis of [0,1] as const){
@@ -608,11 +651,11 @@ export class SceneView {
     for(const handle of handles){
       let node=this.handleNodes.get(handle.key);
       if(!node){
-        node=document.createElement("button");node.type="button";node.className="model-handle";
+        node=document.createElement("button");node.type="button";node.className="model-handle"+(handle.objectDrag?" object-drag-handle":"");
         this.handleNodes.set(handle.key,node);this.handles.append(node);
       }
       node.setAttribute("aria-label",handle.label);node.title=handle.label;
-      node.textContent=handle.label==="Move along wall"?"↔":handle.label==="Move up wall"?"↕":"";
+      node.textContent=handle.icon??(handle.label==="Move along wall"?"↔":handle.label==="Move up wall"?"↕":"");
       node.onpointerdown=event=>this.startHandle(event,handle);
       const point=handle.at.clone().project(this.camera);
       node.style.left=(point.x/2+.5)*100+"%";
@@ -632,6 +675,13 @@ export class SceneView {
     const along=handle.axis?handle.at.clone().add(handle.axis).project(this.camera).sub(start):undefined;
     const dx=along?along.x*rect.width/2:0,dy=along?-along.y*rect.height/2:0;
     const length=dx*dx+dy*dy;
+    const plane=new T.Plane(up,-handle.at.y);
+    const ray=new T.Raycaster();
+    const projectPoint=(x:number,y:number)=>{
+      ray.setFromCamera(new T.Vector2((x-rect.left)/rect.width*2-1,1-(y-rect.top)/rect.height*2),this.camera);
+      return ray.ray.intersectPlane(plane,new T.Vector3());
+    };
+    const origin=handle.objectDrag&&!handle.axis?projectPoint(startX,startY):undefined;
     let last:EditIntent|undefined;
     this.controls.enabled=false;
     this.activeHandleCancel=()=>{
@@ -650,9 +700,8 @@ export class SceneView {
       const x=e.clientX-startX,y=e.clientY-startY;
       if(Math.abs(x)+Math.abs(y)<1&&!last)return;
       const fine=e.shiftKey?.1:1;
-      const ray=new T.Raycaster();
-      ray.setFromCamera(new T.Vector2(((startX+x*fine-rect.left)/rect.width)*2-1,1-((startY+y*fine-rect.top)/rect.height)*2),this.camera);
-      const point=ray.ray.intersectPlane(new T.Plane(up,-handle.at.y),new T.Vector3())??handle.at;
+      const point=projectPoint(startX+x*fine,startY+y*fine)??handle.at.clone();
+      if(origin)point.sub(origin).add(handle.at);
       let delta=length>.1?fine*(x*dx+y*dy)/length:0;
       if(this.state?.grid&&!e.shiftKey){
         const step=this.state.gridStep;
@@ -982,6 +1031,7 @@ export class SceneView {
     if (this.state) this.lighting.prioritize(this.state.selected, this.state.view === "Walk" ? this.camera.position : this.controls.target);
     this.renderer.render(this.scene, this.camera);
     this.refreshHandles();
+    this.refreshObjectAnchor();
     const values=this.cameraValues();
     const label=JSON.stringify(Object.values(values).map(value=>Math.round(value*1000)));
     if(label!==this.lastCamera){this.lastCamera=label;this.handlers.camera(values);}
